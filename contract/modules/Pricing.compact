@@ -1,0 +1,124 @@
+// The exchange's arithmetic, as pure circuits with no ledger access.
+//
+// There is no division in Compact. The caller states every amount, and these only check that it is
+// no more than is due. Asking for less leaves the rest in the pool.
+module Pricing {
+  import CompactStandardLibrary;
+  import "Types";
+
+  // A range's bounds are square roots of prices in units of 1 / rangeUnit(): sqrtLow 65536 is a
+  // price of one base unit of tokenB per base unit of tokenA.
+  export pure circuit rangeUnit(): Uint<17> {
+    return 65536;
+  }
+
+  // The curve. Holding x of tokenA and y of tokenB with liquidity s, a pool trades as a
+  // constant-product pool whose reserves are each larger by what its range leaves out:
+  // x + s / sqrtHigh and y + s * sqrtLow, with the bounds as real numbers. With the bounds in units
+  // of 1 / Q, Q = rangeUnit(), and multiplied by sqrtHigh and Q to stay whole, those are
+  // XS = x * sqrtHigh + s * Q and YS = y * Q + s * sqrtLow, and the pool holds at s when
+  // XS * YS >= s^2 * sqrtHigh * Q. As s grows the right side outgrows the left, as
+  // sqrtLow < sqrtHigh, so it holds from 0 up to a largest s, and no further. A pool's s is its
+  // shares, and `s` has a bit to spare so that one more than any can be asked.
+  export pure circuit rangeHolds(
+    x: Uint<64>,
+    y: Uint<64>,
+    s: Uint<65>,
+    sqrtLow: Uint<32>,
+    sqrtHigh: Uint<32>
+  ): Boolean {
+    return (x * sqrtHigh + s * rangeUnit()) * (y * rangeUnit() + s * sqrtLow)
+      >= s * s * sqrtHigh * rangeUnit();
+  }
+
+  // What a pool offers for one trade: it may pay `amountOut` when `amountOut * per <= due`.
+  export struct Offer {
+    due: Uint<207>,
+    per: Uint<144>,
+  }
+
+  // What pool `p`, with these reserves and `shares`, offers for `amountIn`: tokenA in for tokenB
+  // when `forward`. The product XS * YS may not fall, with only 10000 - feeBps of every 10000 of
+  // the input counted. Each amount scales as its token's reserve does: tokenA by sqrtHigh, tokenB
+  // by rangeUnit(). With `added` for the input counted and scaled, the condition is
+  //   (virtualIn * 10000 + added) * (virtualOut - amountOut * scaleOut)
+  //     >= virtualIn * 10000 * virtualOut,
+  // and taking the right side from both leaves the one in Offer, with nothing to subtract.
+  export pure circuit offerFor(
+    p: Pool,
+    shares: Uint<64>,
+    forward: Boolean,
+    reserveIn: Uint<64>,
+    reserveOut: Uint<64>,
+    amountIn: Uint<64>
+  ): Offer {
+    return offerOn(p, scaled(p, shares, forward, reserveIn, reserveOut), amountIn);
+  }
+
+  // A pool's reserves on its curve, scaled as offerFor says, the input's first. What a trade of any
+  // size is due follows from these, so a settlement that weighs several sizes computes them once.
+  export struct Scaled {
+    virtualIn: Uint<97>,
+    virtualOut: Uint<97>,
+    scaleIn: Uint<32>,
+    scaleOut: Uint<32>,
+  }
+
+  export pure circuit scaled(
+    p: Pool,
+    shares: Uint<64>,
+    forward: Boolean,
+    reserveIn: Uint<64>,
+    reserveOut: Uint<64>
+  ): Scaled {
+    const scaleA: Uint<32> = p.sqrtHigh;
+    const scaleB: Uint<32> = rangeUnit();
+    // Typed, so each widens without a checked cast: both are under 2^97.
+    const scaledA: Uint<97> = (forward ? reserveIn : reserveOut) * scaleA + shares * scaleB;
+    const scaledB: Uint<97> = (forward ? reserveOut : reserveIn) * scaleB + shares * p.sqrtLow;
+    return Scaled {
+      virtualIn: forward ? scaledA : scaledB,
+      virtualOut: forward ? scaledB : scaledA,
+      scaleIn: forward ? scaleA : scaleB,
+      scaleOut: forward ? scaleB : scaleA
+    };
+  }
+
+  // What pool `p` offers for `amountIn` on reserves scaled as `s`.
+  export pure circuit offerOn(p: Pool, s: Scaled, amountIn: Uint<64>): Offer {
+    const added = amountIn * s.scaleIn * (10000 - p.feeBps);
+    return Offer { due: added * s.virtualOut, per: (s.virtualIn * 10000 + added) * s.scaleOut };
+  }
+
+  // Whether a pool would sell `amount` of `order` at no worse than the order's own price,
+  // leastOut / amountIn, before what it pays is rounded down: whether it can take `amount` in, and
+  // both its reserve and its unrounded offer, due / per, are at least amount * leastOut / amountIn.
+  // Each falls short of that from some amount on, and never comes back, so the amounts it accepts
+  // run from 0 to a largest, and a settler can show which that is by trying one more. Rounded, it
+  // would come and go near that largest, and leave the settler a choice. The offer's condition
+  // has the amount on both sides, as `added` is a multiple of it, and dividing it out leaves
+  //   leastOut * (virtualIn * 10000 + added) * scaleOut
+  //     <= scaleIn * (10000 - feeBps) * virtualOut * amountIn,
+  // under 2^211 on either side, where comparing due and per as they are would pass a field element.
+  export pure circuit accepts(
+    p: Pool,
+    s: Scaled,
+    reserveIn: Uint<64>,
+    reserveOut: Uint<64>,
+    order: Order,
+    amount: Uint<65>
+  ): Boolean {
+    const net = 10000 - p.feeBps;
+    const fits = reserveIn + amount <= 18446744073709551615;
+    const held = amount * order.leastOut <= reserveOut * order.amountIn;
+    const priced = order.leastOut * (s.virtualIn * 10000 + amount * s.scaleIn * net) * s.scaleOut
+      <= s.scaleIn * net * s.virtualOut * order.amountIn;
+    return fits && held && priced;
+  }
+
+  // Whether a pool may pay `amountOut`, for an offer it made. `amountOut` has a bit to spare, so
+  // one more than any amount can be asked.
+  export pure circuit offers(offer: Offer, amountOut: Uint<65>): Boolean {
+    return amountOut * offer.per <= offer.due;
+  }
+}

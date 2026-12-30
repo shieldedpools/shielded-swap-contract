@@ -1,0 +1,137 @@
+name: Deploy
+
+# Run by hand from main, so the deploy tooling is what's on main. It deploys a published release:
+# built from its tag, and only if that matches the package on npm byte for byte.
+#
+# Only preprod is offered: the exchange has had no security review, so it doesn't go to mainnet yet.
+#
+# Create a GitHub environment named preprod, with:
+#   - deployment branches limited to main
+#   - the MIDNIGHT_SEED secret: a hex seed or a BIP39 phrase, such as one from 1AM, of a wallet
+#     used only to pay deploy fees. Keep little more than one deploy needs in it. It has no power
+#     over the contract, which has no maintenance authority.
+#   - the BLOCKFROST_PROJECT_ID secret: a Blockfrost token for preprod
+#
+# A new wallet syncs from genesis, which took 57 minutes on mainnet in November 2026 and was on course
+# for about 4 hours on preprod. GitHub stops a job after 6 hours, so the sync can carry over two jobs,
+# which hand the wallet's progress on as an artifact. The whole run is given 12 hours.
+#
+# A deploy can't be undone or changed, and running it twice makes a second contract.
+on:
+  workflow_dispatch:
+    inputs:
+      network:
+        description: Network to deploy to
+        type: choice
+        required: true
+        options:
+          - preprod
+      version:
+        description: Published release to deploy, such as 0.1.0
+        type: string
+        required: true
+      confirm:
+        description: Type the network name again to confirm
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.network }}
+
+env:
+  # The shielded-pools contract on preprod. The deploy script checks that its circuits are those of
+  # the release this package depends on, and that nobody can change it.
+  SHIELDED_POOLS: bc3e6f3bfbe1a6bad120fc0af8bde3557576c6627047e1cd3e84c358aa9190e2
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check the request
+        env:
+          NETWORK: ${{ inputs.network }}
+          CONFIRM: ${{ inputs.confirm }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Run this from main"; exit 1; }
+          [[ "$CONFIRM" == "$NETWORK" ]] || { echo "The confirmation doesn't match $NETWORK"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $VERSION"; exit 1; }
+          # Fail now rather than after the sync. The deploy job still checks the release in full.
+          npm view "@shieldedpools/swap@$VERSION" version | grep -qx "$VERSION" || {
+            echo "@shieldedpools/swap $VERSION isn't on npm"; exit 1; }
+
+  # Each sync job stops syncing 20 minutes before its timeout, to save its progress and hand over.
+  sync-1:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 310
+    environment: ${{ inputs.network }}
+    outputs:
+      synced: ${{ steps.sync.outputs.synced }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: sync
+        uses: ./.github/actions/sync
+        with:
+          network: ${{ inputs.network }}
+          seed: ${{ secrets.MIDNIGHT_SEED }}
+          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          shielded-pools: ${{ env.SHIELDED_POOLS }}
+          minutes: 290
+
+  sync-2:
+    needs: sync-1
+    if: needs.sync-1.outputs.synced == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 310
+    environment: ${{ inputs.network }}
+    outputs:
+      synced: ${{ steps.sync.outputs.synced }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: sync
+        uses: ./.github/actions/sync
+        with:
+          network: ${{ inputs.network }}
+          seed: ${{ secrets.MIDNIGHT_SEED }}
+          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          shielded-pools: ${{ env.SHIELDED_POOLS }}
+          minutes: 290
+          resume: true
+          last: true
+
+  # Resumes the synced wallet, which only has to catch up on the last few minutes, and leaves time to
+  # build and check the release, and for the deploy itself.
+  deploy:
+    needs: [sync-1, sync-2]
+    if: >-
+      !cancelled() &&
+      (needs.sync-1.outputs.synced == 'true' || needs.sync-2.outputs.synced == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: ${{ inputs.network }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wallet-state
+          path: ${{ runner.temp }}/wallet-state
+      - uses: ./.github/actions/deploy
+        with:
+          network: ${{ inputs.network }}
+          seed: ${{ secrets.MIDNIGHT_SEED }}
+          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          shielded-pools: ${{ env.SHIELDED_POOLS }}
+          version: ${{ inputs.version }}
+          wallet-state: ${{ runner.temp }}/wallet-state/wallet.state
+          sync-minutes: 30

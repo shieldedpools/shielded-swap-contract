@@ -1,0 +1,51 @@
+// How the exchange moves value: through the shielded-pools contract, with cross-contract calls.
+//
+// - Paying in: the caller's wrapped coin goes to the wrapper's `unshield`, which releases the
+//   underlying token to the exchange.
+// - Paying out: the exchange sends the underlying token to the wrapper, and the wrapper's
+//   `shield` mints its wrapped coin to the recipient, under a nonce the caller chooses. The
+//   recipient stays as private as in a direct `shield`.
+// - Paying a settler its tips: straight from this contract's balance, as unshielded tokens.
+module Wrapper {
+  import CompactStandardLibrary;
+  import "Types";
+
+  // The wrapper the exchange calls and pays.
+  export sealed ledger wrapper: ShieldedPools;
+
+  // Has the wrapper unshield a coin of `token` the caller pays it into this contract's balance,
+  // and returns the amount. The wrapper checks that the coin is its wrapped form of `token`.
+  export circuit payIn(token: Bytes<32>, coin: ShieldedCoinInfo): Uint<64> {
+    wrapper.unshield(token, coin, left<ContractAddress, UserAddress>(kernel.self()));
+    const amount = coin.value as Uint<64>;
+    receiveUnshielded(token, amount);
+    return amount;
+  }
+
+  // Sends `amount` of `token` from this contract's balance to the wrapper, which mints its
+  // wrapped coin to `to` under `nonce`.
+  export circuit payOut(
+    token: Bytes<32>,
+    amount: Uint<64>,
+    nonce: Bytes<32>,
+    to: Either<ZswapCoinPublicKey, ContractAddress>
+  ): ShieldedCoinInfo {
+    // Not sendUnshielded, which also claims that the wrapper received this. The ledger adds up one
+    // call's claims for a token and wants a single receipt of the total, so two payouts of one
+    // token would be refused. The claim isn't needed: this call can only land together with the
+    // `shield` it makes, in the same part of the transaction, and that takes in exactly `amount`.
+    kernel.incUnshieldedOutputs(left<Bytes<32>, Bytes<32>>(token), amount);
+    return wrapper.shield(token, amount, nonce, to);
+  }
+
+  // Pays a settlement's tips in one token straight from this contract's balance, as a UTXO of the
+  // settler's. sendUnshielded claims that `to` receives `amount`, which the transaction's
+  // unshielded offer must create, in the same section as this call. So the settler can't be
+  // changed once the call is proved. One claim for each token, as the ledger adds up a call's
+  // claims to a recipient anyway.
+  export circuit payTips(token: Bytes<32>, amount: Uint<128>, to: UserAddress): [] {
+    if (amount != 0) {
+      sendUnshielded(token, amount, right<ContractAddress, UserAddress>(to));
+    }
+  }
+}

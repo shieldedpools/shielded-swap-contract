@@ -1,0 +1,127 @@
+// The types the exchange shares across its modules and with clients.
+module Types {
+  import CompactStandardLibrary;
+
+  // A pool's terms, which never change. It trades tokenA and tokenB between two prices, of tokenB
+  // per tokenA, whose square roots are `sqrtLow` and `sqrtHigh` in units of 1 / rangeUnit().
+  // `feeBps` is its fee, in basis points of a trade's input, which stays in the reserves. An order
+  // sells at least `leastA` of tokenA or `leastB` of tokenB. A deposit pays in at least one of
+  // those, and it and a withdrawal are for at least `leastShares`. So filling the queue ties up
+  // real money. An entry also tips whoever settles it at least `leastTipA` of tokenA or
+  // `leastTipB` of tokenB: an order in the token it sells, a deposit in either, and a withdrawal in both,
+  // as far as what it's paid goes. Both can be 0.
+  export struct Pool {
+    tokenA: Bytes<32>,
+    tokenB: Bytes<32>,
+    sqrtLow: Uint<32>,
+    sqrtHigh: Uint<32>,
+    feeBps: Uint<16>,
+    leastA: Uint<64>,
+    leastB: Uint<64>,
+    leastShares: Uint<64>,
+    leastTipA: Uint<64>,
+    leastTipB: Uint<64>,
+  }
+
+  // What a pool holds, in base units, the shares it has issued, and the number of the next entry
+  // in its queue to settle. `shares` is also the pool's liquidity on its curve, as rangeHolds says.
+  export struct Market {
+    reserveA: Uint<64>,
+    reserveB: Uint<64>,
+    shares: Uint<64>,
+    next: Uint<64>,
+  }
+
+  // An order to sell exactly `amountIn` of `sells` for `buys`, for at least `leastOut` in all. It
+  // names no pool: it joins one pool's queue, and at its turn fills whole if that pool pays its
+  // price for all of it. If not, an order that `waits` fills the largest part the pool pays its
+  // price for, if that's big enough, and what's left rests until someone queues it again, in any
+  // pool of its tokens, or its trader cancels it. Any other is refunded then. So a market order
+  // asks for a little less than the pool pays now and doesn't wait, and a limit order asks for
+  // more and does. Fills and a refund pay `to`. An order is public, so `to` should be a key made
+  // for it alone, and `cancelHash` the cancelHash of a fresh secret. `tip`, in base units of
+  // `sells` and paid on top of `amountIn`, goes to whoever settles it, as modules/Queue says. It
+  // never enters a pool, and a cancel refunds what's left of it.
+  export struct Order {
+    sells: Bytes<32>,
+    buys: Bytes<32>,
+    amountIn: Uint<64>,
+    tip: Uint<64>,
+    leastOut: Uint<64>,
+    waits: Boolean,
+    to: ZswapCoinPublicKey,
+    cancelHash: Field,
+  }
+
+  // One order of up to three placed together, and the pool it's for. One whose `amountIn` is 0 is
+  // unused.
+  export struct Leg {
+    pool: Bytes<32>,
+    order: Order,
+  }
+
+  // A deposit into one pool, of exactly `amountA` and `amountB`. At its turn it mints the most
+  // shares both cover and refunds what those don't need, or refunds all of it if that's under
+  // `leastShares`. Shares and refunds pay `to`. `tipA` and `tipB`, paid on top of the amounts, go
+  // to whoever settles it, either way. `salt` tells apart deposits that are otherwise the same.
+  export struct Deposit {
+    amountA: Uint<64>,
+    amountB: Uint<64>,
+    tipA: Uint<64>,
+    tipB: Uint<64>,
+    leastShares: Uint<64>,
+    to: ZswapCoinPublicKey,
+    salt: Field,
+  }
+
+  // A withdrawal from one pool of exactly `shares`, handed in when it joins the queue. At its turn
+  // it pays their part of both reserves: up to `tipA` and `tipB` of it to whoever settles it, and
+  // the rest to `to`.
+  export struct Withdrawal {
+    shares: Uint<64>,
+    tipA: Uint<64>,
+    tipB: Uint<64>,
+    to: ZswapCoinPublicKey,
+    salt: Field,
+  }
+
+  // An entry being settled: an order, the `left` of it still to sell, the `tip` left of its tip,
+  // and its `origin`, as entryId says. `part` is how much of `left` it sells, `amountOut` what
+  // that's paid, both 0 if it can't be filled, and `tipShare` the share of its tip that part
+  // earns, as modules/Queue says. A slot whose order has `amountIn` 0 is unused.
+  export struct Slot {
+    order: Order,
+    left: Uint<64>,
+    tip: Uint<64>,
+    origin: Field,
+    part: Uint<64>,
+    amountOut: Uint<64>,
+    tipShare: Uint<64>,
+  }
+
+  // What a turn leaves resting of entry `id`: the entry with `left` of it, `tip` of its tip and
+  // `origin`, as entryId says. A settlement publishes one for each entry that rests, so whoever
+  // follows an order reads its next entry rather than working it out from the reserves.
+  export struct Rest {
+    id: Field,
+    left: Uint<64>,
+    tip: Uint<64>,
+    origin: Field,
+  }
+
+  // The circuits of shielded-pools the exchange calls, declared exactly as its source defines
+  // them. A cross-contract call is matched against the callee, so these must not drift.
+  export contract ShieldedPools {
+    circuit shield(
+      token: Bytes<32>,
+      amount: Uint<64>,
+      nonce: Bytes<32>,
+      recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    ): ShieldedCoinInfo;
+    circuit unshield(
+      token: Bytes<32>,
+      coin: ShieldedCoinInfo,
+      recipient: Either<ContractAddress, UserAddress>
+    ): [];
+  }
+}

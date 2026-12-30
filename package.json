@@ -1,0 +1,62 @@
+{
+  "name": "@shieldedpools/swap",
+  "version": "0.1.0",
+  "description": "A shielded exchange for the wrapped tokens of the Shielded Pool contract, with shared pools and limit orders.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shieldedpools/shielded-swap-contract.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./contract/managed/shielded-dex/contract/index.d.ts",
+      "default": "./contract/managed/shielded-dex/contract/index.js"
+    },
+    "./contract-info.json": "./contract/managed/shielded-dex/compiler/contract-info.json",
+    "./artifacts/*": "./contract/managed/shielded-dex/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "contract/shielded-dex.compact",
+    "contract/modules",
+    "contract/managed/shielded-dex"
+  ],
+  "scripts": {
+    "build": "compact compile +0.38.0 contract/shielded-dex.compact contract/managed/shielded-dex",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "test:fuzz": "for seed in 1 2 3 4 5 6 7 8 9 10; do FUZZ_SEEDS=$seed FUZZ_STEPS=${FUZZ_STEPS:-400} node --disable-warning=ExperimentalWarning --test test/fuzz.test.ts || exit 1; done",
+    "test:e2e": "compact compile +0.38.0 test/e2e/token.compact test/e2e/managed/token && node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/e2e/local.test.ts",
+    "test:network": "compact compile +0.38.0 test/e2e/token.compact test/e2e/managed/token && node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=3600000 test/e2e/network.test.ts",
+    "deploy": "node --disable-warning=ExperimentalWarning scripts/deploy.ts",
+    "prepublishOnly": "npm run build && npm test",
+    "release": "npm run build && npm test && mkdir -p release && npm pack --pack-destination release"
+  },
+  "dependencies": {
+    "@midnightntwrk/compact-runtime-v1": "0.23.0"
+  },
+  "devDependencies": {
+    "@midnightntwrk/ledger-v9": "1.0.2",
+    "@midnightntwrk/wallet-sdk-abstractions": "3.0.0",
+    "@midnightntwrk/wallet-sdk-dust-wallet": "5.1.0",
+    "@midnightntwrk/wallet-sdk-facade": "5.0.1",
+    "@midnightntwrk/wallet-sdk-hd": "4.0.0",
+    "@midnightntwrk/wallet-sdk-shielded": "4.0.1",
+    "@midnightntwrk/wallet-sdk-unshielded-wallet": "4.0.1",
+    "@scure/bip39": "2.4.0",
+    "@shieldedpools/contracts": "0.3.0",
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.2",
+    "rxjs": "7.8.2",
+    "ws": "8.22.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "overrides": {
+    "effect": "3.22.4"
+  }
+}

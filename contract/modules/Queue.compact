@@ -1,0 +1,331 @@
+// Each pool's queue of trades, deposits and withdrawals. They're numbered as they land, and settle
+// in that order, each at the reserves the one before it left. This module has the orders;
+// modules/Liquidity has the deposits and withdrawals. An order that can't be filled whole is
+// refunded, or, if it `waits`, fills what part it can and steps aside, and what's left rests until
+// it queues again or its trader cancels it. Each entry tips whoever settles it, so that clearing a
+// queue pays.
+//
+// Joining never reads the market or the queue's length, so any number proved against one state
+// can land in one block. Settling reads both, so settlements of one pool land one after another.
+// Anyone can prove one, because an entry leaves them no choices: its number fixes when it runs,
+// and the reserves fix exactly what it's paid. Every entry can settle, so none can hold up those
+// behind it.
+//
+// A resting order fills only by queueing again, so it takes its turn like any other.
+module Queue {
+  import CompactStandardLibrary;
+  import "Types";
+  import "Pricing";
+  import "Wrapper";
+  import "Pools";
+
+  // Always empty. Looking a value up puts it in the transaction's public data, which the proof
+  // fixes, and stores nothing. The queue keeps only an entry's hash, so this is where a settler
+  // finds the order, and a trader the nonce their coin was made from.
+  export ledger publishedOrders: Set<Order>;
+  export ledger publishedNonces: Set<Field>;
+  // Always empty too: where a settlement publishes what each entry it settles leaves resting. It
+  // shows nothing that the order, the reserves and the rules don't already fix.
+  export ledger publishedRests: Set<Rest>;
+
+  // The entries that wait and weren't filled whole at their turn, whichever pool that was in.
+  export ledger resting: Set<Field>;
+  // The orders cancelled while one of their entries was queued, by orderId. None of their entries
+  // can queue again.
+  export ledger cancelled: Set<Field>;
+
+  // An order's own hash, which its cancel mark is kept under. Each kind of entry is hashed under
+  // its own tag, so one can never settle as another. As with poolId, clients must use the
+  // release's own.
+  export pure circuit orderId(order: Order): Field {
+    return transientHash<[Field, Order]>(["shielded-dex:order" as Field, order]);
+  }
+
+  // What the queues and the resting set store of an order: an entry, with `left` of it still to
+  // sell and `tip` left of its tip. As placed, an order has all of both left and `origin` 0. Each
+  // entry it rests as after that has the origin of the turn that left it, as originOf says, so no
+  // two resting entries share an id, even of identical orders.
+  export pure circuit entryId(order: Order, left: Uint<64>, tip: Uint<64>, origin: Field): Field {
+    return transientHash<[Field, Order, Uint<64>, Uint<64>, Field]>(
+      ["shielded-dex:entry" as Field, order, left, tip, origin]
+    );
+  }
+
+  // The origin of an entry that turn number `turn` in `pool`'s queue left resting. Each turn is
+  // taken once, so no two entries are given the same one.
+  export pure circuit originOf(pool: Bytes<32>, turn: Uint<64>): Field {
+    return transientHash<[Field, Bytes<32>, Uint<64>]>(
+      ["shielded-dex:origin" as Field, pool, turn]
+    );
+  }
+
+  // What an order carries so that the holder of `secret` can cancel it. It also makes each order's
+  // hash unique.
+  export pure circuit cancelHash(secret: Bytes<32>): Field {
+    return transientHash<Vector<2, Bytes<32>>>([pad(32, "shielded-dex:cancel"), secret]);
+  }
+
+  // The nonce of the coin that pays entry `id`, number `turn` in its queue, when it was settled
+  // with `nonce`. For a resting order that's refunded, `turn` is 2^64 - 1. A call that pays an
+  // entry more than one coin evolves this for the others. The settler's nonce is part of it because
+  // one that was known in advance would let anyone mint the same coin first, and the settlement
+  // would then fail. The entry is part of it so that no settler can pay two entries with the same
+  // coin.
+  export pure circuit payoutNonce(nonce: Field, id: Field, turn: Uint<64>): Bytes<32> {
+    return transientHash<Vector<3, Field>>([nonce, id, turn as Field]) as Bytes<32>;
+  }
+
+  // Whether an order sells a pool's tokenA. Fails if the pool doesn't trade its tokens.
+  circuit sellsA(p: Pool, order: Order): Boolean {
+    const forward = order.sells == p.tokenA;
+    assert(
+      forward ? order.buys == p.tokenB : order.sells == p.tokenB && order.buys == p.tokenA,
+      "shielded-dex: not the pool's tokens"
+    );
+    return forward;
+  }
+
+  // Queues a leg's order, which its caller has to be paid for, and returns the token it sells. An
+  // unused leg does nothing.
+  circuit joinLeg(leg: Leg): Bytes<32> {
+    const pool = leg.pool;
+    const order = leg.order;
+    if (order.amountIn == 0) {
+      return default<Bytes<32>>;
+    } else {
+      assert(pools.member(pool), "shielded-dex: no pool");
+      const p = pools.lookup(pool);
+      assert(order.leastOut > 0, "shielded-dex: zero amount");
+      const forward = sellsA(p, order);
+      assert(order.amountIn >= (forward ? p.leastA : p.leastB), "shielded-dex: order too small");
+      assert(order.tip >= (forward ? p.leastTipA : p.leastTipB), "shielded-dex: tip too small");
+      assert(order.to != default<ZswapCoinPublicKey>, "shielded-dex: zero recipient");
+
+      const id = entryId(order, order.amountIn, order.tip, 0 as Field);
+      // The queue ignores a second copy, which would strand what it paid. A copy among the legs is
+      // refused too, because the first is queued by the time the second is checked. A copy may
+      // rest already: what rests has an origin, so it's another entry.
+      assert(!queues.lookup(pool).member(id), "shielded-dex: order already queued");
+      assert(!publishedOrders.member(order), "shielded-dex: unreachable");
+      queues.lookup(pool).insert(id);
+      return order.sells;
+    }
+  }
+
+  // Queues one to three orders that sell the same token, in one pool or several, paid with one
+  // coin. From there each is on its own: it settles in its own pool's turn, and is filled, refunded
+  // or left resting whatever becomes of the others.
+  export circuit joinQueues(legs: Vector<3, Leg>, coin: ShieldedCoinInfo): [] {
+    const first = legs[0].order.amountIn;
+    const second = legs[1].order.amountIn;
+    const third = legs[2].order.amountIn;
+    assert(first > 0, "shielded-dex: zero amount");
+    const token = joinLeg(legs[0]);
+    const token1 = joinLeg(legs[1]);
+    const token2 = joinLeg(legs[2]);
+    assert(second == 0 || token1 == token, "shielded-dex: orders sell different tokens");
+    assert(third == 0 || token2 == token, "shielded-dex: orders sell different tokens");
+    const paid = payIn(token, coin);
+    // Each order pays its tip on top of what it sells, and an unused leg's tip counts for nothing.
+    // The sum is of a wider type than a coin's value, so it can't wrap round.
+    const total = first + legs[0].order.tip
+      + (second == 0 ? 0 : second + legs[1].order.tip)
+      + (third == 0 ? 0 : third + legs[2].order.tip);
+    assert(paid == total, "shielded-dex: coin isn't the stated amount");
+  }
+
+  // Settles a slot's entry on the market the last one left, and returns the market after it, and
+  // what the entry tips the settler in tokenA and in tokenB.
+  //
+  // An entry fills whole if the pool would pay all that's left at the order's price or better.
+  // Otherwise an order that waits fills in part, if it can: the largest part the pool would pay at
+  // that price, but at least the pool's least of the token it sells, and leaving at least that.
+  // What's left then rests as a new entry. Before rounding, the pool pays any part it takes at the
+  // order's price or better; rounded down, a part can come to under a unit less than that. Each
+  // fill is exactly the pool's offer for what it takes, so the settler chooses nothing.
+  //
+  // An order's first turn tips the pool's least tip for the token it sells, filled or not, and
+  // what's left of its tip then pays for the rest of it in proportion as it fills: a part of `left`
+  // earns that share of the tip, rounded down, which the settler states as `tipShare`. An entry
+  // that leaves the queue for good, filled whole or refunded, tips all that's left. So a turn that
+  // fills nothing after the first earns nothing, and what a whole order tips over all its turns is
+  // exactly its `tip`.
+  circuit settleSlot(
+    pool: Bytes<32>, p: Pool, market: Market, slot: Slot, nonce: Field
+  ): [Market, Uint<64>, Uint<64>] {
+    const order = slot.order;
+    if (order.amountIn == 0) {
+      return [market, 0, 0];
+    } else {
+      const remaining = slot.left;
+      const id = entryId(order, remaining, slot.tip, slot.origin);
+      const turn = queues.lookup(pool).lookup(id);
+      assert(turn == market.next, "shielded-dex: not the next order");
+
+      // It trades the pool's tokens, or it couldn't have joined the queue.
+      const forward = order.sells == p.tokenA;
+      const reserveIn = forward ? market.reserveA : market.reserveB;
+      const reserveOut = forward ? market.reserveB : market.reserveA;
+      const least = forward ? p.leastA : p.leastB;
+      const part = slot.part;
+      assert(part <= remaining, "shielded-dex: more than is left");
+      const rest = remaining - part;
+      const filled = part > 0;
+      const whole = part == remaining;
+      // Whether it may fill in part here. Every part is then worth at least a unit at its price,
+      // and so is every remainder, which is at least some pool's least.
+      const splits = order.waits && remaining >= least + least
+        && least * order.leastOut >= order.amountIn;
+      const s = scaled(p, market.shares, forward, reserveIn, reserveOut);
+      // The pool must accept the part, or for an entry not filled, all of it or the least part.
+      const tried: Uint<64> = filled ? part : splits ? least : remaining;
+      const accepted = accepts(p, s, reserveIn, reserveOut, order, tried);
+      if (filled) {
+        assert(accepted, "shielded-dex: less than the order accepts");
+        if (!whole) {
+          assert(splits, "shielded-dex: order can't fill in part");
+          assert(part >= least && rest >= least, "shielded-dex: part too small");
+          // And not one more, nor all of it where what's left would be too small.
+          const more: Uint<65> = rest == least ? remaining : part + 1;
+          assert(
+            !accepts(p, s, reserveIn, reserveOut, order, more), "shielded-dex: too little filled"
+          );
+        }
+      } else {
+        assert(!accepted, "shielded-dex: order can be filled");
+      }
+
+      // Exactly what the pool offers for the part, or all of its reserve, if that's less.
+      const out = slot.amountOut;
+      const offer = offerOn(p, s, part);
+      assert(offers(offer, out), "shielded-dex: too much out");
+      assert(!(out + 1 <= reserveOut && offers(offer, out + 1)), "shielded-dex: too little out");
+
+      // The tip. An entry as placed has origin 0, and its first turn tips at most what it carries.
+      const first = slot.origin == 0 as Field;
+      const leastTip = forward ? p.leastTipA : p.leastTipB;
+      const turnTip = first ? (slot.tip < leastTip ? slot.tip : leastTip) : 0;
+      const pot = slot.tip - turnTip;
+      // tipShare is pot * part / remaining, rounded down. Each side is under 2^128, as every
+      // factor is under 2^64 and tipShare + 1 at most 2^64. It's at most pot, as part is at most
+      // remaining, and 0 if nothing fills.
+      const share = slot.tipShare;
+      assert(
+        share * remaining <= pot * part && pot * part < (share + 1) * remaining,
+        "shielded-dex: not the tip's share"
+      );
+      const rests = order.waits && !whole;
+      const tipLeft = rests ? pot - share : 0;
+
+      queues.lookup(pool).remove(id);
+      if (rests) {
+        // A turn that changes the entry gives what rests a new origin. One that leaves it as it
+        // was rests the same entry, so a cancel being proved for it still holds.
+        const origin = (first || filled) ? originOf(pool, market.next) : slot.origin;
+        assert(
+          !publishedRests.member(Rest { id: id, left: rest, tip: tipLeft, origin: origin }),
+          "shielded-dex: unreachable"
+        );
+        resting.insert(entryId(order, rest, tipLeft, origin));
+      }
+      if (filled || !order.waits) {
+        payOut(
+          filled ? order.buys : order.sells,
+          filled ? out : remaining,
+          payoutNonce(nonce, id, market.next),
+          left<ZswapCoinPublicKey, ContractAddress>(order.to)
+        );
+      }
+
+      // The subtraction fails if the pool doesn't hold what it pays.
+      const afterIn = (reserveIn + part) as Uint<64>;
+      const afterOut = (reserveOut - out) as Uint<64>;
+      const tipped = slot.tip - tipLeft;
+      return [
+        Market {
+          reserveA: forward ? afterIn : afterOut,
+          reserveB: forward ? afterOut : afterIn,
+          shares: market.shares,
+          next: (market.next + 1) as Uint<64>
+        },
+        forward ? tipped : 0,
+        forward ? 0 : tipped
+      ];
+    }
+  }
+
+  export circuit settleNext(
+    pool: Bytes<32>, slots: Vector<3, Slot>, nonce: Field, tipsTo: UserAddress
+  ): [] {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    assert(slots[0].order.amountIn > 0, "shielded-dex: nothing to settle");
+    assert(!publishedNonces.member(nonce), "shielded-dex: unreachable");
+    assert(tipsTo != default<UserAddress>, "shielded-dex: zero recipient");
+    const p = pools.lookup(pool);
+    const market0 = markets.lookup(pool);
+    const [market1, a1, b1] = settleSlot(pool, p, market0, slots[0], nonce);
+    const [market2, a2, b2] = settleSlot(pool, p, market1, slots[1], nonce);
+    const [market3, a3, b3] = settleSlot(pool, p, market2, slots[2], nonce);
+    markets.insert(pool, market3);
+    payTips(p.tokenA, a1 + a2 + a3, tipsTo);
+    payTips(p.tokenB, b1 + b2 + b3, tipsTo);
+  }
+
+  // Puts a resting entry at the back of a pool's queue. Any pool of its tokens will do, as whoever
+  // fills it pays at least what it asks. The pool's minimum still holds, for what's left.
+  export circuit queueAgain(
+    pool: Bytes<32>, order: Order, remaining: Uint<64>, tip: Uint<64>, origin: Field
+  ): [] {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    const p = pools.lookup(pool);
+    assert(remaining >= (sellsA(p, order) ? p.leastA : p.leastB), "shielded-dex: order too small");
+    const id = entryId(order, remaining, tip, origin);
+    assert(!cancelled.member(orderId(order)), "shielded-dex: order cancelled");
+    // The queue would ignore a second copy, which would strand what it paid.
+    assert(!queues.lookup(pool).member(id), "shielded-dex: order already queued");
+    takeResting(id);
+    queues.lookup(pool).insert(id);
+  }
+
+  // Cancels an order, by one of its entries. A resting one is refunded what's left of it and of
+  // its tip: for the holder of its secret, or for anyone once the order is cancelled. A queued one
+  // still has its turn, because what it gets then is already fixed, and settlements being proved
+  // rely on it. But the order is marked, and no entry of it can queue again, so what that turn
+  // leaves resting, and any copy resting or queued elsewhere, waits only for a refund. Otherwise
+  // anyone could undo a cancel by queueing the order first. The mark stays after a refund, so it
+  // still holds for the others.
+  export circuit cancel(
+    pool: Bytes<32>,
+    order: Order,
+    remaining: Uint<64>,
+    tip: Uint<64>,
+    origin: Field,
+    isOwner: Boolean,
+    nonce: Field
+  ): [] {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    const id = entryId(order, remaining, tip, origin);
+    const mark = orderId(order);
+    if (queues.lookup(pool).member(id)) {
+      assert(isOwner, "shielded-dex: not the order's secret");
+      cancelled.insert(mark);
+    } else {
+      takeResting(id);
+      assert(isOwner || cancelled.member(mark), "shielded-dex: not the order's secret");
+      assert(!publishedNonces.member(nonce), "shielded-dex: unreachable");
+      // In one coin. What's left of the order and its tip is no more than one coin paid in, which
+      // was under 2^64.
+      payOut(
+        order.sells,
+        (remaining + tip) as Uint<64>,
+        payoutNonce(nonce, id, 18446744073709551615),
+        left<ZswapCoinPublicKey, ContractAddress>(order.to)
+      );
+    }
+  }
+
+  circuit takeResting(id: Field): [] {
+    assert(resting.member(id), "shielded-dex: order isn't resting");
+    resting.remove(id);
+  }
+}

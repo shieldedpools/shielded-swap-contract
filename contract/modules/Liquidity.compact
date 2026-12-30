@@ -1,0 +1,214 @@
+// Deposits and withdrawals, which join a pool's queue like orders and settle in their turn, one
+// at a time. A pool's share coins are this contract's own, minted under the pool's id, so each
+// pool's have their own colour.
+//
+// A deposit mints the most shares both its amounts cover at its turn, and takes only what those
+// need, rounded up. A withdrawal pays its part of each reserve, rounded down. So neither lowers
+// what a share is worth, and the pool's reserves still hold at its shares, as both scale by the
+// same factor or better. As with orders, a settler states every amount and the circuit checks it
+// is the only one the reserves allow. Each pays its tips at its turn: a deposit's on top of its
+// amounts, whether it mints or not, and a withdrawal's out of what it's paid.
+module Liquidity {
+  import CompactStandardLibrary;
+  import "Types";
+  import "Wrapper";
+  import "Pools";
+  import "Queue";
+
+  // Always empty, like publishedOrders: this is where a settler finds a deposit or withdrawal.
+  export ledger publishedDeposits: Set<Deposit>;
+  export ledger publishedWithdrawals: Set<Withdrawal>;
+
+  // What the queue stores of a deposit or withdrawal, each under its own tag, as orderId says.
+  export pure circuit depositId(deposit: Deposit): Field {
+    return transientHash<[Field, Deposit]>(["shielded-dex:deposit" as Field, deposit]);
+  }
+  export pure circuit withdrawalId(withdrawal: Withdrawal): Field {
+    return transientHash<[Field, Withdrawal]>(["shielded-dex:withdrawal" as Field, withdrawal]);
+  }
+
+  export circuit joinDeposit(
+    pool: Bytes<32>,
+    deposit: Deposit,
+    coinA: ShieldedCoinInfo,
+    coinB: ShieldedCoinInfo
+  ): [] {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    const p = pools.lookup(pool);
+    assert(
+      deposit.amountA > 0 && deposit.amountB > 0 && deposit.leastShares > 0,
+      "shielded-dex: zero amount"
+    );
+    // One token's minimum is enough, as a pool near the end of its range needs little of the other.
+    // Without it, a deposit too small to mint its leastShares would hold a place for nothing.
+    assert(
+      deposit.leastShares >= p.leastShares
+        && (deposit.amountA >= p.leastA || deposit.amountB >= p.leastB),
+      "shielded-dex: deposit too small"
+    );
+    assert(
+      deposit.tipA >= p.leastTipA || deposit.tipB >= p.leastTipB, "shielded-dex: tip too small"
+    );
+    assert(deposit.to != default<ZswapCoinPublicKey>, "shielded-dex: zero recipient");
+
+    const id = depositId(deposit);
+    // The queue ignores a second copy, which would strand what it paid.
+    assert(!queues.lookup(pool).member(id), "shielded-dex: deposit already queued");
+    assert(!publishedDeposits.member(deposit), "shielded-dex: unreachable");
+    // Each coin pays its side's tip on top. The sums are of a wider type, so they can't wrap round.
+    const paidA = payIn(p.tokenA, coinA);
+    assert(paidA == deposit.amountA + deposit.tipA, "shielded-dex: coin isn't the stated amount");
+    const paidB = payIn(p.tokenB, coinB);
+    assert(paidB == deposit.amountB + deposit.tipB, "shielded-dex: coin isn't the stated amount");
+    queues.lookup(pool).insert(id);
+  }
+
+  // Hands in a share coin for a withdrawal. It's received and never spent, as this contract has
+  // no circuit that spends a coin, so it's gone for good. Until the withdrawal settles, the pool's
+  // shares still count it.
+  export circuit joinWithdrawal(
+    pool: Bytes<32>,
+    withdrawal: Withdrawal,
+    coin: ShieldedCoinInfo
+  ): [] {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    const p = pools.lookup(pool);
+    assert(withdrawal.shares > 0, "shielded-dex: zero amount");
+    assert(withdrawal.shares >= p.leastShares, "shielded-dex: withdrawal too small");
+    // Both, unlike a deposit's, as these come out of what it's paid: a tip stated on one side alone
+    // could be on one the pool holds nothing of.
+    assert(
+      withdrawal.tipA >= p.leastTipA && withdrawal.tipB >= p.leastTipB,
+      "shielded-dex: tip too small"
+    );
+    assert(withdrawal.to != default<ZswapCoinPublicKey>, "shielded-dex: zero recipient");
+
+    const id = withdrawalId(withdrawal);
+    assert(!queues.lookup(pool).member(id), "shielded-dex: withdrawal already queued");
+    assert(!publishedWithdrawals.member(withdrawal), "shielded-dex: unreachable");
+    assert(coin.color == tokenType(pool, kernel.self()), "shielded-dex: not the pool's shares");
+    assert(coin.value == withdrawal.shares, "shielded-dex: coin isn't the stated amount");
+    receiveShielded(coin);
+    queues.lookup(pool).insert(id);
+  }
+
+  // Takes entry `id` off the queue if it's the market's next, and returns the market.
+  circuit takeTurn(pool: Bytes<32>, id: Field, nonce: Field, tipsTo: UserAddress): Market {
+    assert(pools.member(pool), "shielded-dex: no pool");
+    assert(!publishedNonces.member(nonce), "shielded-dex: unreachable");
+    assert(tipsTo != default<UserAddress>, "shielded-dex: zero recipient");
+    const market = markets.lookup(pool);
+    assert(queues.lookup(pool).lookup(id) == market.next, "shielded-dex: not the next entry");
+    queues.lookup(pool).remove(id);
+    return market;
+  }
+
+  // Settles a deposit. `minted` is the most shares both amounts cover, which can pass 64 bits when
+  // a reserve is small: it's under 2^128, as each side's bound is under amount * shares, and at
+  // least one reserve is above 0. If the deposit mints, `takeA` and `takeB` are what those shares
+  // need of each token, rounded up. A reserve of 0 needs none of its token.
+  export circuit depositNext(
+    pool: Bytes<32>,
+    deposit: Deposit,
+    minted: Uint<128>,
+    takeA: Uint<64>,
+    takeB: Uint<64>,
+    nonce: Field,
+    tipsTo: UserAddress
+  ): [] {
+    const id = depositId(deposit);
+    const market = takeTurn(pool, id, nonce, tipsTo);
+    const s = market.shares;
+    const x = market.reserveA;
+    const y = market.reserveB;
+    // At most 2^128 * 2^64 on either side, far inside a field element.
+    assert(
+      minted * x <= deposit.amountA * s && minted * y <= deposit.amountB * s,
+      "shielded-dex: too many shares"
+    );
+    assert(
+      (minted + 1) * x > deposit.amountA * s || (minted + 1) * y > deposit.amountB * s,
+      "shielded-dex: too few shares"
+    );
+    const enough = minted >= deposit.leastShares && s + minted <= 18446744073709551615;
+    if (enough) {
+      // minted is under 2^64 here, so what each side needs is no more than it paid.
+      assert(
+        minted * x <= takeA * s && takeA * s < minted * x + s
+          && minted * y <= takeB * s && takeB * s < minted * y + s,
+        "shielded-dex: not what the shares need"
+      );
+    }
+    // Refunded in full if it's too few shares, or the pool can't hold them or what they take.
+    const mints = enough
+      && x + takeA <= 18446744073709551615 && y + takeB <= 18446744073709551615;
+    const keptA = mints ? takeA : 0;
+    const keptB = mints ? takeB : 0;
+    const shares = (mints ? minted : 0) as Uint<64>;
+
+    const p = pools.lookup(pool);
+    const to = left<ZswapCoinPublicKey, ContractAddress>(deposit.to);
+    const n = payoutNonce(nonce, id, market.next);
+    if (mints) {
+      mintShieldedToken(pool, shares, n, to);
+    }
+    if (deposit.amountA > keptA) {
+      payOut(p.tokenA, deposit.amountA - keptA, evolveNonce(1, n), to);
+    }
+    if (deposit.amountB > keptB) {
+      payOut(p.tokenB, deposit.amountB - keptB, evolveNonce(2, n), to);
+    }
+    payTips(p.tokenA, deposit.tipA, tipsTo);
+    payTips(p.tokenB, deposit.tipB, tipsTo);
+    markets.insert(pool, Market {
+      reserveA: (x + keptA) as Uint<64>,
+      reserveB: (y + keptB) as Uint<64>,
+      shares: (s + shares) as Uint<64>,
+      next: (market.next + 1) as Uint<64>
+    });
+  }
+
+  // Settles a withdrawal: `outA` and `outB` are its part of each reserve, rounded down. It can't
+  // fail, as the shares it handed in are among the pool's, and so are no more than them. Its tips
+  // come out of those parts, as far as they go, and `to` is paid the rest. A side with nothing
+  // left for `to` pays no coin.
+  export circuit withdrawNext(
+    pool: Bytes<32>,
+    withdrawal: Withdrawal,
+    outA: Uint<64>,
+    outB: Uint<64>,
+    nonce: Field,
+    tipsTo: UserAddress
+  ): [] {
+    const id = withdrawalId(withdrawal);
+    const market = takeTurn(pool, id, nonce, tipsTo);
+    const s = market.shares;
+    const w = withdrawal.shares;
+    assert(
+      outA * s <= w * market.reserveA && w * market.reserveA < outA * s + s
+        && outB * s <= w * market.reserveB && w * market.reserveB < outB * s + s,
+      "shielded-dex: not the withdrawal's part"
+    );
+
+    const p = pools.lookup(pool);
+    const to = left<ZswapCoinPublicKey, ContractAddress>(withdrawal.to);
+    const n = payoutNonce(nonce, id, market.next);
+    // Whether a side leaves anything for `to` once its tip is taken. If not, the tip is all of it.
+    const restA = withdrawal.tipA < outA;
+    const restB = withdrawal.tipB < outB;
+    if (restA) {
+      payOut(p.tokenA, outA - withdrawal.tipA, n, to);
+    }
+    if (restB) {
+      payOut(p.tokenB, outB - withdrawal.tipB, evolveNonce(1, n), to);
+    }
+    payTips(p.tokenA, restA ? withdrawal.tipA : outA, tipsTo);
+    payTips(p.tokenB, restB ? withdrawal.tipB : outB, tipsTo);
+    markets.insert(pool, Market {
+      reserveA: market.reserveA - outA,
+      reserveB: market.reserveB - outB,
+      shares: s - w,
+      next: (market.next + 1) as Uint<64>
+    });
+  }
+}

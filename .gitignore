@@ -1,0 +1,8 @@
+node_modules/
+release/
+# Built by `npm run build`, and shipped in the package.
+contract/managed/
+# Built by the end-to-end tests.
+test/e2e/managed/
+# Registry settings stay local, as in shielded-pools.
+.npmrc

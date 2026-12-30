@@ -1,0 +1,195 @@
+pragma language_version 0.30;
+
+import CompactStandardLibrary;
+import "modules/Types";
+import "modules/Pricing";
+import "modules/Wrapper";
+import "modules/Pools";
+import "modules/Queue";
+import "modules/Liquidity";
+
+// An exchange for the wrapped tokens of a shielded-pools contract, such as sNIGHT, that trades
+// against shared pools anyone can create and supply.
+//
+// Traders and providers pay in and are paid in the wrapper's shielded coins, and this contract
+// never holds one: modules/Wrapper moves every coin through the wrapper. So pools' reserves are
+// this contract's unshielded balances:
+//
+//   this contract's balance of a token == that token's reserves summed over every pool,
+//        plus what every queued or resting entry still holds: what's left of an order and of its
+//        tip, and a deposit's amounts and tips
+//
+// A provider holds a pool's share coins, which this contract mints, and hands them back to leave.
+//
+// A trader proves one call, placeOrders, and a provider one, addLiquidity or removeLiquidity. Each
+// joins its pool's queue, or for a trade split over several pools each of their queues, and
+// whoever settles a queue pays them, and is tipped for it. modules/Queue explains why they needn't
+// be trusted.
+//
+// An entry shows its pool, amounts and the key it pays, but not who paid. A key made for one entry
+// says nothing about who holds it. A pool's terms and reserves are public, but not who supplies it.
+// Nobody has any power over a pool, or this contract, that others don't.
+
+// What clients read and call without a proof, alongside the circuits below.
+export {
+  Pool, Market, Order, Leg, Deposit, Withdrawal, Slot, Scaled, Rest,
+  pools, markets, queues, resting, cancelled, wrapper,
+  poolId, lockedShares, orderId, entryId, originOf, depositId, withdrawalId, cancelHash,
+  payoutNonce, rangeUnit, rangeHolds, offerFor, offers, scaled, offerOn, accepts
+};
+
+constructor(shieldedPools: ShieldedPools) {
+  wrapper = disclose(shieldedPools);
+}
+
+// Rejects a recipient nobody could spend from. The conditions look at the active side only: the
+// other side is unconstrained, so comparing whole values could be dodged.
+circuit checkRecipient(to: Either<ZswapCoinPublicKey, ContractAddress>): [] {
+  assert(!to.is_left || to.left != default<ZswapCoinPublicKey>, "shielded-dex: zero recipient");
+  // This contract has no circuit to spend a coin it owns, so paying it would lock the value.
+  assert(to.is_left || to.right != kernel.self(), "shielded-dex: recipient is this contract");
+}
+
+// Creates the pool on `terms`, for anyone, with `amountA` of tokenA and `amountB` of tokenB, in
+// base units, paid with wrapped coins worth exactly that. `shares` must be exactly the range's
+// liquidity for those amounts, and the pool mints all but lockedShares() of them to `recipient`,
+// under `nonce`. There is one pool for each set of terms, so this fails if it exists.
+export circuit createPool(
+  terms: Pool,
+  amountA: Uint<64>,
+  amountB: Uint<64>,
+  shares: Uint<64>,
+  coinA: ShieldedCoinInfo,
+  coinB: ShieldedCoinInfo,
+  nonce: Bytes<32>,
+  recipient: Either<ZswapCoinPublicKey, ContractAddress>
+): ShieldedCoinInfo {
+  const pool = disclose(terms);
+  const a = disclose(amountA);
+  const b = disclose(amountB);
+  const s = disclose(shares);
+  const to = disclose(recipient);
+  checkRecipient(to);
+  checkTerms(pool, a, b, s);
+
+  const paidA = payIn(pool.tokenA, disclose(coinA));
+  assert(paidA == a, "shielded-dex: coin isn't the stated amount");
+  const paidB = payIn(pool.tokenB, disclose(coinB));
+  assert(paidB == b, "shielded-dex: coin isn't the stated amount");
+  const id = poolId(pool);
+  addPool(id, pool, a, b, s);
+  return mintShieldedToken(id, s - lockedShares(), disclose(nonce), to);
+}
+
+// Queues one to three orders, each in the pool its leg names, paid with one wrapped coin worth
+// exactly their total, tips included. They must sell the same token. So a trade can be split over
+// several pools at once: all of its orders are queued or none are, and each then settles in its own
+// pool's turn, which pays `order.to` its trade or its refund, or if it `waits`, what part it can
+// fill, and leaves the rest resting. A leg whose order has `amountIn` 0 is unused, and the first
+// must be used.
+export circuit placeOrders(legs: Vector<3, Leg>, coin: ShieldedCoinInfo): [] {
+  joinQueues(disclose(legs), disclose(coin));
+}
+
+// Queues a deposit into a pool, paid with wrapped coins worth exactly its amounts and tips.
+// Settling it pays `deposit.to` its shares and what they don't need, or refunds it.
+export circuit addLiquidity(
+  pool: Bytes<32>,
+  deposit: Deposit,
+  coinA: ShieldedCoinInfo,
+  coinB: ShieldedCoinInfo
+): [] {
+  joinDeposit(disclose(pool), disclose(deposit), disclose(coinA), disclose(coinB));
+}
+
+// Queues a withdrawal from a pool, handing in a share coin of exactly `withdrawal.shares`.
+// Settling it pays `withdrawal.to` its part of both reserves, less its tips.
+export circuit removeLiquidity(
+  pool: Bytes<32>,
+  withdrawal: Withdrawal,
+  coin: ShieldedCoinInfo
+): [] {
+  joinWithdrawal(disclose(pool), disclose(withdrawal), disclose(coin));
+}
+
+// Settles the next one to three orders in a pool's queue, for anyone, and pays each its trade, in
+// whole or in part, or its refund, or leaves it resting. The slots must hold the entries in turn,
+// with exactly what each is due. `nonce` must be fresh and random. A slot whose order has
+// `amountIn` 0 is unused. Their tips go to `tipsTo`, as unshielded tokens, which the proof fixes.
+export circuit settle(
+  pool: Bytes<32>,
+  slots: Vector<3, Slot>,
+  nonce: Field,
+  tipsTo: UserAddress
+): [] {
+  settleNext(disclose(pool), disclose(slots), disclose(nonce), disclose(tipsTo));
+}
+
+// Settles a deposit that's next in a pool's queue, for anyone: `shares` is the most both its
+// amounts cover, and `takeA` and `takeB` what those need, rounded up, as modules/Liquidity says.
+// `nonce` must be fresh and random. Its tips go to `tipsTo`.
+export circuit settleDeposit(
+  pool: Bytes<32>,
+  deposit: Deposit,
+  shares: Uint<128>,
+  takeA: Uint<64>,
+  takeB: Uint<64>,
+  nonce: Field,
+  tipsTo: UserAddress
+): [] {
+  depositNext(
+    disclose(pool), disclose(deposit), disclose(shares), disclose(takeA), disclose(takeB),
+    disclose(nonce), disclose(tipsTo)
+  );
+}
+
+// Settles a withdrawal that's next in a pool's queue, for anyone, paying exactly its part of each
+// reserve, rounded down. `nonce` must be fresh and random. Its tips go to `tipsTo`.
+export circuit settleWithdrawal(
+  pool: Bytes<32>,
+  withdrawal: Withdrawal,
+  outA: Uint<64>,
+  outB: Uint<64>,
+  nonce: Field,
+  tipsTo: UserAddress
+): [] {
+  withdrawNext(
+    disclose(pool), disclose(withdrawal), disclose(outA), disclose(outB), disclose(nonce),
+    disclose(tipsTo)
+  );
+}
+
+// Queues a resting entry again, for anyone, in any pool of its tokens whose minimum what's `left`
+// of it meets. Worth doing once that pool would pay it enough. `tip` and `origin` are the entry's,
+// as entryId says.
+export circuit requeue(
+  pool: Bytes<32>,
+  order: Order,
+  left: Uint<64>,
+  tip: Uint<64>,
+  origin: Field
+): [] {
+  queueAgain(disclose(pool), disclose(order), disclose(left), disclose(tip), disclose(origin));
+}
+
+// Cancels an order, for the holder of the secret behind its `cancelHash`, by one of its entries:
+// `left`, `tip` and `origin` are the entry's. If it's queued in `pool`, it still has its turn, and
+// then no entry of the order can queue again. Otherwise, if it's resting, this refunds what's left
+// of it and of its tip to `order.to`, so `pool` can be any pool where it isn't queued. Anyone can
+// refund a resting entry, with any secret, once its order is cancelled. `nonce` must be fresh and
+// random.
+export circuit cancelOrder(
+  pool: Bytes<32>,
+  order: Order,
+  left: Uint<64>,
+  tip: Uint<64>,
+  origin: Field,
+  secret: Bytes<32>,
+  nonce: Field
+): [] {
+  const asked = disclose(order);
+  cancel(
+    disclose(pool), asked, disclose(left), disclose(tip), disclose(origin),
+    disclose(cancelHash(secret) == asked.cancelHash), disclose(nonce)
+  );
+}

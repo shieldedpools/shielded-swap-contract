@@ -1,0 +1,58 @@
+// Shared pools: where they're stored, and how one is created.
+//
+// A pool's terms never change, so reading them never conflicts with anything. Its market changes
+// only when an entry in its queue settles, in modules/Queue and modules/Liquidity.
+module Pools {
+  import CompactStandardLibrary;
+  import "Types";
+  import "Pricing";
+
+  // Every map is keyed by poolId(terms), and holds an entry for each pool.
+  export ledger pools: Map<Bytes<32>, Pool>;
+  export ledger markets: Map<Bytes<32>, Market>;
+  // The trades, deposits and withdrawals waiting on each pool, by their ids, numbered from 0 as
+  // they land.
+  export ledger queues: Map<Bytes<32>, NumberedSet<Field>>;
+
+  // Shares that a pool's first deposit mints to nobody. They keep its reserves from ever being
+  // emptied, and its creator from raising a share's price until later deposits round to nothing.
+  export pure circuit lockedShares(): Uint<11> {
+    return 1000;
+  }
+
+  // Poseidon, which is cheap to prove. Compact doesn't promise that a later version computes the
+  // same transientHash. This contract's circuits never change, so clients must keep to the
+  // release's own poolId. It is also the domain its share coins are minted under, so each pool's
+  // have their own colour.
+  export pure circuit poolId(terms: Pool): Bytes<32> {
+    return transientHash<[Field, Pool]>(["shielded-dex:pool" as Field, terms]) as Bytes<32>;
+  }
+
+  // Whether a pool can be created on these terms with `a` and `b` base units and `shares`.
+  export circuit checkTerms(p: Pool, a: Uint<64>, b: Uint<64>, shares: Uint<64>): [] {
+    assert(p.tokenA != p.tokenB, "shielded-dex: same token");
+    assert(p.feeBps < 10000, "shielded-dex: fee takes the whole trade");
+    assert(p.sqrtLow > 0 && p.sqrtLow < p.sqrtHigh, "shielded-dex: no such range");
+    // Both, so the pool starts with a price inside its range rather than at an edge.
+    assert(a > 0 && b > 0, "shielded-dex: zero amount");
+    // The creator's shares must be enough to withdraw.
+    assert(
+      shares > lockedShares() && shares >= lockedShares() + p.leastShares,
+      "shielded-dex: too few shares"
+    );
+    // Exactly the range's liquidity. More would pay out too much, and less would let the pool
+    // trade outside its range.
+    assert(
+      rangeHolds(a, b, shares, p.sqrtLow, p.sqrtHigh)
+        && !rangeHolds(a, b, shares + 1, p.sqrtLow, p.sqrtHigh),
+      "shielded-dex: not the range's shares"
+    );
+  }
+
+  export circuit addPool(id: Bytes<32>, p: Pool, a: Uint<64>, b: Uint<64>, shares: Uint<64>): [] {
+    assert(!pools.member(id), "shielded-dex: pool exists");
+    pools.insert(id, p);
+    markets.insert(id, Market { reserveA: a, reserveB: b, shares: shares, next: 0 });
+    queues.insertDefault(id);
+  }
+}
