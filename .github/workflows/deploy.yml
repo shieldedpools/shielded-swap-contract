@@ -10,7 +10,8 @@ name: Deploy
 #   - the MIDNIGHT_SEED secret: a hex seed or a BIP39 phrase, such as one from 1AM, of a wallet
 #     used only to pay deploy fees. Keep little more than one deploy needs in it. It has no power
 #     over the contract, which has no maintenance authority.
-#   - the BLOCKFROST_PROJECT_ID secret: a Blockfrost token for preprod
+#   - the DEMETER_INDEXER_KEY and DEMETER_NODE_KEY secrets: Demeter's Midnight GraphQL and RPC keys for
+#     preprod. Give the keys alone, not addresses, so that GitHub hides them wherever a log shows one.
 #
 # A new wallet syncs from genesis, which took 57 minutes on mainnet in November 2026 and was on course
 # for about 4 hours on preprod. GitHub stops a job after 6 hours, so the sync can carry over two jobs,
@@ -81,7 +82,8 @@ jobs:
         with:
           network: ${{ inputs.network }}
           seed: ${{ secrets.MIDNIGHT_SEED }}
-          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          demeter-indexer-key: ${{ secrets.DEMETER_INDEXER_KEY }}
+          demeter-node-key: ${{ secrets.DEMETER_NODE_KEY }}
           shielded-pools: ${{ env.SHIELDED_POOLS }}
           minutes: 290
 
@@ -102,7 +104,8 @@ jobs:
         with:
           network: ${{ inputs.network }}
           seed: ${{ secrets.MIDNIGHT_SEED }}
-          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          demeter-indexer-key: ${{ secrets.DEMETER_INDEXER_KEY }}
+          demeter-node-key: ${{ secrets.DEMETER_NODE_KEY }}
           shielded-pools: ${{ env.SHIELDED_POOLS }}
           minutes: 290
           resume: true
@@ -130,7 +133,8 @@ jobs:
         with:
           network: ${{ inputs.network }}
           seed: ${{ secrets.MIDNIGHT_SEED }}
-          blockfrost-project-id: ${{ secrets.BLOCKFROST_PROJECT_ID }}
+          demeter-indexer-key: ${{ secrets.DEMETER_INDEXER_KEY }}
+          demeter-node-key: ${{ secrets.DEMETER_NODE_KEY }}
           shielded-pools: ${{ env.SHIELDED_POOLS }}
           version: ${{ inputs.version }}
           wallet-state: ${{ runner.temp }}/wallet-state/wallet.state

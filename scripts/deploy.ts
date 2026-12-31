@@ -56,12 +56,12 @@ export interface Network {
   node: string;
   indexerHttp: string;
   indexerWs: string;
-  /** Blockfrost serves the network, so every URL needs BLOCKFROST_PROJECT_ID as `project_id`. */
-  blockfrost?: true;
+  /** Demeter serves the network, and each host starts with a key: see `endpoints`. */
+  demeter?: true;
 }
 
 // From docs.midnight.network/guides/networks-and-environments. Midnight retired its own preprod and
-// mainnet endpoints on 9 October 2026, so both go through Blockfrost, with a token for each network.
+// mainnet endpoints on 9 October 2026, so both go through Demeter, with keys for each network.
 // Preprod moved to ledger 9 on 9 November 2026 (docs.midnight.network/relnotes/ledger-9).
 export const NETWORKS: Record<string, Network> = {
   undeployed: {
@@ -75,16 +75,16 @@ export const NETWORKS: Record<string, Network> = {
     indexerWs: "wss://indexer.preview.midnight.network/api/v4/graphql/ws",
   },
   preprod: {
-    node: "https://rpc.midnight-preprod.blockfrost.io",
-    indexerHttp: "https://midnight-preprod.blockfrost.io/api/v0",
-    indexerWs: "wss://midnight-preprod.blockfrost.io/api/v0/ws",
-    blockfrost: true,
+    node: "https://midnight-preprod.midnight-rpc-m1.dmtr.host",
+    indexerHttp: "https://midnight-preprod.midnight-graphql-m1.dmtr.host/api/v4/graphql",
+    indexerWs: "wss://midnight-preprod.midnight-graphql-m1.dmtr.host/api/v4/graphql/ws",
+    demeter: true,
   },
   mainnet: {
-    node: "https://rpc.midnight-mainnet.blockfrost.io",
-    indexerHttp: "https://midnight-mainnet.blockfrost.io/api/v0",
-    indexerWs: "wss://midnight-mainnet.blockfrost.io/api/v0/ws",
-    blockfrost: true,
+    node: "https://midnight-mainnet.midnight-rpc-m1.dmtr.host",
+    indexerHttp: "https://midnight-mainnet.midnight-graphql-m1.dmtr.host/api/v4/graphql",
+    indexerWs: "wss://midnight-mainnet.midnight-graphql-m1.dmtr.host/api/v4/graphql/ws",
+    demeter: true,
   },
 };
 
@@ -175,19 +175,20 @@ export function masterSeed(secret: string): Uint8Array {
   return bip39.mnemonicToSeedSync(phrase);
 }
 
-// Blockfrost takes the token as a query parameter, which the wallet's WebSocket clients can send.
-export function endpoints(network: Network): Omit<Network, "blockfrost"> {
-  if (!network.blockfrost) return network;
-  const token = requireEnv("BLOCKFROST_PROJECT_ID");
-  const withToken = (url: string) => {
-    const parsed = new URL(url);
-    parsed.searchParams.set("project_id", token);
-    return parsed.toString();
+// Demeter takes the key as the first label of the host, which the wallet's WebSocket clients can send.
+// It gives the node and the indexer a key each.
+export function endpoints(network: Network): Omit<Network, "demeter"> {
+  if (!network.demeter) return network;
+  const withKey = (url: string, variable: string) => {
+    const key = requireEnv(variable);
+    // Not shown when it's wrong: a deploy's log can be public.
+    if (!/^[a-z0-9_-]+$/i.test(key)) throw new Error(`${variable} has to be the key alone, not an address`);
+    return url.replace("://", `://${key}.`);
   };
   return {
-    node: withToken(network.node),
-    indexerHttp: withToken(network.indexerHttp),
-    indexerWs: withToken(network.indexerWs),
+    node: withKey(network.node, "DEMETER_NODE_KEY"),
+    indexerHttp: withKey(network.indexerHttp, "DEMETER_INDEXER_KEY"),
+    indexerWs: withKey(network.indexerWs, "DEMETER_INDEXER_KEY"),
   };
 }
 
@@ -218,8 +219,8 @@ export async function chainParameters(indexerHttp: string): Promise<ledger.Ledge
 
 /**
  * The subprotocols to offer, without the indexer's deflate variant. The wallet SDK always offers it, and
- * Blockfrost accepts it, then closes the subscription (1011) as soon as it starts. The standard
- * protocol works everywhere; the SDK's wrapper passes its text frames straight through.
+ * a host can accept it, then close the subscription (1011) as soon as it starts, as Blockfrost did. The
+ * standard protocol works everywhere; the SDK's wrapper passes its text frames straight through.
  */
 export function withoutDeflate(protocols?: string | string[]): string | string[] | undefined {
   return Array.isArray(protocols) ? protocols.filter((protocol) => protocol !== DEFLATE_PROTOCOL) : protocols;
@@ -265,7 +266,7 @@ class StandardWebSocket extends WebSocket {
 
 export async function openWallet(
   id: string,
-  network: Omit<Network, "blockfrost">,
+  network: Omit<Network, "demeter">,
   seed: Uint8Array,
   parameters: ledger.LedgerParameters,
   saved?: SavedWallet,

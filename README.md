@@ -183,7 +183,7 @@ npm run -s deploy
 
 It refuses to deploy unless `SHIELDED_POOLS_ADDRESS` holds an immutable shielded-pools contract with the verifier keys of the `@shieldedpools/contracts` release this package depends on. The exchange is deployed with no maintenance authority, so neither can change later.
 
-The script is adapted from shielded-pools' own. `MIDNIGHT_NETWORK` picks `undeployed` (the default), `preview`, `preprod` or `mainnet`; preprod and mainnet need `BLOCKFROST_PROJECT_ID`. `MIDNIGHT_SYNC_MINUTES`, `MIDNIGHT_WALLET_STATE` and `--sync-only` carry a long wallet sync over several runs, and `CONTRACT_DIR` deploys another build instead of `contract/managed/shielded-dex`.
+The script is adapted from shielded-pools' own. `MIDNIGHT_NETWORK` picks `undeployed` (the default), `preview`, `preprod` or `mainnet`; preprod and mainnet go through [Demeter](https://demeter.run), and need its GraphQL and RPC keys in `DEMETER_INDEXER_KEY` and `DEMETER_NODE_KEY`. `MIDNIGHT_SYNC_MINUTES`, `MIDNIGHT_WALLET_STATE` and `--sync-only` carry a long wallet sync over several runs, and `CONTRACT_DIR` deploys another build instead of `contract/managed/shielded-dex`.
 
 Preprod uses the [deploy workflow](.github/workflows/deploy.yml). Run it from `main` with a published version. It builds that version from its tag, and refuses to deploy unless the build matches the npm package byte for byte.
 

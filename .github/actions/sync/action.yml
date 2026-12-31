@@ -10,8 +10,12 @@ inputs:
   seed:
     description: Seed of the wallet that pays the fee
     required: true
-  blockfrost-project-id:
-    description: Blockfrost token for the network, which preprod and mainnet need
+  demeter-indexer-key:
+    description: Demeter's Midnight GraphQL key for the network, which preprod and mainnet need
+    required: false
+    default: ""
+  demeter-node-key:
+    description: Demeter's Midnight RPC key for the network, which preprod and mainnet need
     required: false
     default: ""
   shielded-pools:
@@ -56,7 +60,8 @@ runs:
       env:
         MIDNIGHT_NETWORK: ${{ inputs.network }}
         MIDNIGHT_SEED: ${{ inputs.seed }}
-        BLOCKFROST_PROJECT_ID: ${{ inputs.blockfrost-project-id }}
+        DEMETER_INDEXER_KEY: ${{ inputs.demeter-indexer-key }}
+        DEMETER_NODE_KEY: ${{ inputs.demeter-node-key }}
         SHIELDED_POOLS_ADDRESS: ${{ inputs.shielded-pools }}
         MIDNIGHT_WALLET_STATE: ${{ runner.temp }}/wallet-state/wallet.state
         MIDNIGHT_SYNC_MINUTES: ${{ inputs.minutes }}

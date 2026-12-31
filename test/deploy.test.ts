@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { ContractState } from "@midnightntwrk/compact-runtime-v1";
 import { ledger } from "@shieldedpools/swap";
 
-import { callsShieldedPools, exchangeArguments, immutableDeployment, isImmutable } from "../scripts/deploy.ts";
+import { callsShieldedPools, endpoints, exchangeArguments, immutableDeployment, isImmutable, NETWORKS } from "../scripts/deploy.ts";
 
 const contractDir = path.resolve(import.meta.dirname, "../contract/managed/shielded-dex");
 const wrapperDir = path.resolve(import.meta.dirname, "../node_modules/@shieldedpools/contracts/contract/managed/shielded-pools");
@@ -40,5 +40,24 @@ describe("deployment", () => {
     assert.ok(!("wrapperAddress" in state));
     assert.ok(isImmutable(initialState.maintenanceAuthority));
     assert.deepEqual(initialState.operations().toSorted(), ["addLiquidity", "cancelOrder", "createPool", "placeOrders", "removeLiquidity", "requeue", "settle", "settleDeposit", "settleWithdrawal"]);
+  });
+
+  it("puts each Demeter key at the front of its own host, and never shows a wrong one", (t) => {
+    const saved = { ...process.env };
+    t.after(() => { process.env = saved; });
+    process.env.DEMETER_INDEXER_KEY = "graphqlkey\n";
+    process.env.DEMETER_NODE_KEY = "rpckey";
+    assert.deepEqual(endpoints(NETWORKS.preprod!), {
+      node: "https://rpckey.midnight-preprod.midnight-rpc-m1.dmtr.host",
+      indexerHttp: "https://graphqlkey.midnight-preprod.midnight-graphql-m1.dmtr.host/api/v4/graphql",
+      indexerWs: "wss://graphqlkey.midnight-preprod.midnight-graphql-m1.dmtr.host/api/v4/graphql/ws",
+    });
+    assert.equal(endpoints(NETWORKS.preview!), NETWORKS.preview);
+
+    process.env.DEMETER_NODE_KEY = "https://secret.example/";
+    assert.throws(() => endpoints(NETWORKS.preprod!), (error: Error) =>
+      /DEMETER_NODE_KEY/.test(error.message) && !error.message.includes("secret"));
+    delete process.env.DEMETER_NODE_KEY;
+    assert.throws(() => endpoints(NETWORKS.preprod!), /DEMETER_NODE_KEY/);
   });
 });
